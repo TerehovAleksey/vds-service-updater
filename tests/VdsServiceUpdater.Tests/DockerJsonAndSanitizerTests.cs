@@ -48,6 +48,37 @@ public class OutputSanitizerTests
         Assert.Contains("TOKEN=***", text);
     }
 
+    [Theory]
+    [InlineData("Host=db;Password=abc123;Database=x")]
+    [InlineData("{\"password\":\"abc123\"}")]
+    [InlineData("{\"password\" : \"a\\\"abc123\"}")]
+    [InlineData("{\\\"password\\\":\\\"abc123\\\"}")]
+    [InlineData("POSTGRES_PASSWORD=abc123")]
+    [InlineData("PGPASSWORD=abc123")]
+    [InlineData("Host=db;Pwd=abc123")]
+    [InlineData("postgres://user:abc123@db/app")]
+    [InlineData("postgres://user:p@abc123@db/app")]
+    [InlineData("Authorization: Bearer abc123")]
+    [InlineData("Password='a abc123'")]
+    [InlineData("Password=\"a abc123\"")]
+    [InlineData("Password=\"a\"\"b abc123\"")]
+    public void Masks_secret_formats(string text)
+    {
+        var masked = OutputSanitizer.Mask(text, []);
+        Assert.DoesNotContain("abc123", masked);
+        Assert.Contains("***", masked);
+    }
+
+    [Theory]
+    [InlineData("password authentication failed for user \"app\"")]
+    [InlineData("unauthorized: authentication required")]
+    [InlineData("Applying migration '20261225_AddOrders'. https://host:5000/v2/app@sha256")]
+    public void Keeps_ordinary_text(string text) => Assert.Equal(text, OutputSanitizer.Mask(text, []));
+
+    [Fact]
+    public void Masking_json_keeps_neighbouring_fields() =>
+        Assert.Equal("{\"password\":***,\"user\":\"bob\"}", OutputSanitizer.Mask("{\"password\":\"x\",\"user\":\"bob\"}", []));
+
     [Fact]
     public void Tail_keeps_the_end()
     {
