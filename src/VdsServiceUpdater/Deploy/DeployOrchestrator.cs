@@ -139,7 +139,7 @@ public sealed class DeployOrchestrator(
             }
 
             foreach (var r in results.Where(r => !r.Success))
-                Mark(reports, r.Service, x => x with { Status = "failed", Code = IsTimeout(r.Message) ? "timeout" : "apply_failed", Message = r.Message });
+                Mark(reports, r.Service, x => x with { Status = "failed", Code = CodeOf(r.Failure), Message = r.Message });
 
             if (!cfg.RollbackOnFailure) return reports;
 
@@ -235,9 +235,11 @@ public sealed class DeployOrchestrator(
         if (i >= 0) reports[i] = change(reports[i]);
     }
 
-    private static bool IsTimeout(string message) =>
-        message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
-        message.Contains("time limit has expired", StringComparison.OrdinalIgnoreCase);
+    private static string CodeOf(ApplyFailure failure) => failure switch
+    {
+        ApplyFailure.Timeout => "timeout",
+        _ => "apply_failed"
+    };
 
     private static (int Http, string Status, string? Code, string? Message) Classify(IReadOnlyList<ServiceReport> reports, bool dryRun)
     {

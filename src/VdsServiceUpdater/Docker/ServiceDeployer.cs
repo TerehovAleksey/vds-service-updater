@@ -4,7 +4,10 @@ using VdsServiceUpdater.Options;
 
 namespace VdsServiceUpdater.Docker;
 
-public sealed record ServiceApplyResult(string Service, bool Success, string Message);
+public sealed record ServiceApplyResult(string Service, ApplyFailure Failure, string Message)
+{
+    public bool Success => Failure == ApplyFailure.None;
+}
 
 /// <summary>
 /// Применяет уже изменённый YAML: compose (pull + up --no-deps) или swarm (service update / stack deploy)
@@ -56,13 +59,13 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
     {
         var services = images.Keys.ToArray();
 
-        if (remaining() <= TimeSpan.Zero) return FailAll(services, "The deployment time limit has expired.");
+        if (remaining() <= TimeSpan.Zero) return FailAll(services, ApplyFailure.Timeout, "The deployment time limit has expired.");
         var pull = await docker.ComposePullAsync(t, services, remaining(), ct);
-        if (!pull.Success) return FailAll(services, Describe("docker compose pull failed", pull));
+        if (!pull.Success) return FailAll(services, FailureOf(pull), Describe("docker compose pull failed", pull));
 
-        if (remaining() <= TimeSpan.Zero) return FailAll(services, "The deployment time limit has expired.");
+        if (remaining() <= TimeSpan.Zero) return FailAll(services, ApplyFailure.Timeout, "The deployment time limit has expired.");
         var up = await docker.ComposeUpAsync(t, services, remaining(), ct);
-        if (!up.Success) return FailAll(services, Describe("docker compose up failed", up));
+        if (!up.Success) return FailAll(services, FailureOf(up), Describe("docker compose up failed", up));
 
         var stability = TimeSpan.FromSeconds(options.Value.Deploy.StabilitySeconds);
         var tasks = services.Select(async service =>
@@ -72,9 +75,9 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
                 var w = await ReadinessWaiter.WaitForContainersAsync(
                     c => docker.GetComposeContainersAsync(t, service, c), images[service],
                     remaining(), stability, PollInterval, ct);
-                return new ServiceApplyResult(service, w.Success, w.Message);
+                return new ServiceApplyResult(service, w.Failure, w.Message);
             }
-            catch (DockerCommandException ex) { return new ServiceApplyResult(service, false, ex.Message); }
+            catch (DockerCommandException ex) { return new ServiceApplyResult(service, ApplyFailure.Failed, ex.Message); }
         });
         return await Task.WhenAll(tasks);
     }
@@ -92,14 +95,14 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
             {
                 var before = await docker.GetServiceAsync(name, ct);
                 if (before is null) return Missing(service, name);
-                if (AlreadyDeployed(before, image)) return new ServiceApplyResult(service, true, "Service is already running with this image.");
+                if (AlreadyDeployed(before, image)) return new ServiceApplyResult(service, ApplyFailure.None, "Service is already running with this image.");
 
                 var upd = await docker.ServiceUpdateImageAsync(name, image, remaining(), ct);
-                if (!upd.Success) return new ServiceApplyResult(service, false, Describe("docker service update failed", upd));
+                if (!upd.Success) return new ServiceApplyResult(service, FailureOf(upd), Describe("docker service update failed", upd));
 
                 return await WaitSwarmAsync(service, name, before, remaining, ct);
             }
-            catch (DockerCommandException ex) { return new ServiceApplyResult(service, false, ex.Message); }
+            catch (DockerCommandException ex) { return new ServiceApplyResult(service, ApplyFailure.Failed, ex.Message); }
         });
         return await Task.WhenAll(tasks);
     }
@@ -115,26 +118,26 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
             foreach (var s in services)
             {
                 var info = await docker.GetServiceAsync($"{t.StackName}_{s}", ct);
-                if (info is null) return FailAll(services, Missing(s, $"{t.StackName}_{s}").Message);
+                if (info is null) return FailAll(services, ApplyFailure.Failed, Missing(s, $"{t.StackName}_{s}").Message);
                 before[s] = info;
             }
         }
-        catch (DockerCommandException ex) { return FailAll(services, ex.Message); }
+        catch (DockerCommandException ex) { return FailAll(services, ApplyFailure.Failed, ex.Message); }
 
         var render = await docker.ComposeConfigRenderAsync(t, ct);
-        if (!render.Success) return FailAll(services, Describe("docker compose config failed", render));
+        if (!render.Success) return FailAll(services, FailureOf(render), Describe("docker compose config failed", render));
 
         var deploy = await docker.StackDeployAsync(t.StackName!, render.StdOut, remaining(), ct);
-        if (!deploy.Success) return FailAll(services, Describe("docker stack deploy failed", deploy));
+        if (!deploy.Success) return FailAll(services, FailureOf(deploy), Describe("docker stack deploy failed", deploy));
 
         var tasks = services.Select(async s =>
         {
             try
             {
-                if (AlreadyDeployed(before[s], images[s])) return new ServiceApplyResult(s, true, "Service is already running with this image.");
+                if (AlreadyDeployed(before[s], images[s])) return new ServiceApplyResult(s, ApplyFailure.None, "Service is already running with this image.");
                 return await WaitSwarmAsync(s, $"{t.StackName}_{s}", before[s], remaining, ct);
             }
-            catch (DockerCommandException ex) { return new ServiceApplyResult(s, false, ex.Message); }
+            catch (DockerCommandException ex) { return new ServiceApplyResult(s, ApplyFailure.Failed, ex.Message); }
         });
         return await Task.WhenAll(tasks);
     }
@@ -143,7 +146,7 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
     {
         var w = await ReadinessWaiter.WaitForSwarmUpdateAsync(
             c => docker.GetServiceAsync(name, c), before.UpdateStartedAt, remaining(), PollInterval, ct);
-        return new ServiceApplyResult(service, w.Success, w.Message);
+        return new ServiceApplyResult(service, w.Failure, w.Message);
     }
 
     // ---------------- helpers ----------------
@@ -153,10 +156,12 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
         (info.Image ?? "").Split('@')[0] == image && info.UpdateState is not ("updating" or "rollback_started");
 
     private static ServiceApplyResult Missing(string service, string name) =>
-        new(service, false, $"Service '{name}' was not found in Swarm (is the stack deployed?).");
+        new(service, ApplyFailure.Failed, $"Service '{name}' was not found in Swarm (is the stack deployed?).");
 
-    private static IReadOnlyList<ServiceApplyResult> FailAll(IEnumerable<string> services, string message) =>
-        services.Select(s => new ServiceApplyResult(s, false, message)).ToArray();
+    private static IReadOnlyList<ServiceApplyResult> FailAll(IEnumerable<string> services, ApplyFailure failure, string message) =>
+        services.Select(s => new ServiceApplyResult(s, failure, message)).ToArray();
+
+    private static ApplyFailure FailureOf(ProcessResult r) => r.TimedOut ? ApplyFailure.Timeout : ApplyFailure.Failed;
 
     private string Describe(string what, ProcessResult r)
     {

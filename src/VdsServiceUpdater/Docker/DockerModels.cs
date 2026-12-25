@@ -7,7 +7,13 @@ public sealed record ContainerState(string Id, string Status, string? Health, in
 /// <summary>Образ swarm-сервиса (после обновления вида "name:tag@sha256:...") и состояние последнего обновления.</summary>
 public sealed record ServiceInfo(string? Image, string? UpdateState, string? UpdateStartedAt, string? UpdateMessage);
 
-public sealed record WaitResult(bool Success, string Message);
+/// <summary>Вид ошибки применения. Код ответа выбирается по нему, а не по тексту сообщения.</summary>
+public enum ApplyFailure { None, Failed, Timeout }
+
+public sealed record WaitResult(ApplyFailure Failure, string Message)
+{
+    public bool Success => Failure == ApplyFailure.None;
+}
 
 public sealed class DockerCommandException(string message) : Exception(message);
 

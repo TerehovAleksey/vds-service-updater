@@ -79,7 +79,21 @@ public class ServiceDeployerTests
         });
         var r = Assert.Single(await Create(runner).ApplyAsync(Compose(), Img(), TimeSpan.FromMilliseconds(200), CancellationToken.None));
         Assert.False(r.Success);
+        Assert.Equal(ApplyFailure.Timeout, r.Failure);
         Assert.Contains("Timed out", r.Message);
+    }
+
+    [Fact]
+    public async Task Failure_kind_does_not_depend_on_message_text()
+    {
+        // Сетевая ошибка внутри pull: команда завершилась сама, время деплоя не истекло.
+        var network = new FakeRunner(a => a.Contains("pull") ? FakeRunner.Err("dial tcp: connection timed out") : FakeRunner.Ok());
+        var r = Assert.Single(await Create(network).ApplyAsync(Compose(), Img(), Timeout, CancellationToken.None));
+        Assert.Equal(ApplyFailure.Failed, r.Failure);
+
+        var killed = new FakeRunner(a => a.Contains("pull") ? new ProcessResult(-1, "", "", TimedOut: true) : FakeRunner.Ok());
+        r = Assert.Single(await Create(killed).ApplyAsync(Compose(), Img(), Timeout, CancellationToken.None));
+        Assert.Equal(ApplyFailure.Timeout, r.Failure);
     }
 
     [Fact]
