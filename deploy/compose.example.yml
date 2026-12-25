@@ -16,6 +16,7 @@ services:
       Updater__Targets__0__Protected__0: "postgres*"
       Updater__Targets__0__Protected__1: "redis*"
       Updater__Targets__0__Protected__2: "*-db"
+      Updater__Targets__0__OneShot__0: migrator     # одноразовый сервис (миграции): успех = завершение с кодом 0
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /opt/stacks:/opt/stacks                                   # ТЕ ЖЕ пути, что на хосте
