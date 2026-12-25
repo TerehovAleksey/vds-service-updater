@@ -5,9 +5,9 @@ namespace VdsServiceUpdater.Tests;
 
 internal static class DockerTestData
 {
-    public static string Inspect(string status, string? health, int restart, int exit, string image, string id = "abc123def456")
+    public static string Inspect(string status, string? health, int restart, int exit, string image, string id = "abc123def456", string? startedAt = null)
     {
-        var state = new Dictionary<string, object?> { ["Status"] = status, ["ExitCode"] = exit };
+        var state = new Dictionary<string, object?> { ["Status"] = status, ["ExitCode"] = exit, ["StartedAt"] = startedAt };
         if (health is not null) state["Health"] = new { Status = health };
         return JsonSerializer.Serialize(new[] { new { Id = id, RestartCount = restart, State = state, Config = new { Image = image } } });
     }
@@ -19,8 +19,8 @@ internal static class DockerTestData
         return JsonSerializer.Serialize(d);
     }
 
-    public static ContainerState C(string status, string? health = null, int restarts = 0, string image = "app:2", string id = "c1") =>
-        new(id, status, health, restarts, 0, image);
+    public static ContainerState C(string status, string? health = null, int restarts = 0, string image = "app:2", string id = "c1", int exit = 0, bool oneOff = false) =>
+        new(id, status, health, restarts, exit, image, OneOff: oneOff);
 }
 
 internal sealed class FakeRunner(Func<IReadOnlyList<string>, ProcessResult> handler) : IProcessRunner

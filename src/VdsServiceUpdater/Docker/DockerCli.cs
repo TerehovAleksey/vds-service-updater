@@ -1,3 +1,4 @@
+using System.Globalization;
 using VdsServiceUpdater.Options;
 
 namespace VdsServiceUpdater.Docker;
@@ -49,6 +50,18 @@ public sealed class DockerCli(IProcessRunner runner)
         var inspect = await Run(["inspect", .. ids], QueryTimeout, ct);
         if (!inspect.Success) throw new DockerCommandException($"docker inspect exited with code {inspect.ExitCode}: {OutputSanitizer.Tail(inspect.StdErr.Trim(), 300)}");
         return DockerJson.ParseContainers(inspect.StdOut);
+    }
+
+    /// <summary>Конец лога последнего запуска контейнера. Может содержать секреты: наружу только через OutputSanitizer.</summary>
+    public Task<ProcessResult> LogsAsync(ContainerState container, CancellationToken ct)
+    {
+        var args = new List<string> { "logs", "--tail", "50" };
+        // Compose может запустить прежний контейнер повторно: лог прошлых попыток не нужен.
+        // Запас в секунду: первые строки могут быть записаны чуть раньше StartedAt.
+        if (DateTimeOffset.TryParse(container.StartedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var started) && started.Year > 1)
+            args.AddRange(["--since", started.UtcDateTime.AddSeconds(-1).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)]);
+        args.Add(container.Id);
+        return Run(args, QueryTimeout, ct);
     }
 
     // ---- swarm ----

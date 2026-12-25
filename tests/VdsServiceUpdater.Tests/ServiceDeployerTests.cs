@@ -96,6 +96,62 @@ public class ServiceDeployerTests
         Assert.Equal(ApplyFailure.Timeout, r.Failure);
     }
 
+    private static TargetOptions OneShot()
+    {
+        var t = Compose();
+        t.OneShot.Add("app");
+        return t;
+    }
+
+    private static FakeRunner JobRunner(string status, int exit, ProcessResult? logs = null) => new(a => string.Join(' ', a) switch
+    {
+        var s when s.Contains(" ps ") => FakeRunner.Ok("abc123def456\n"),
+        var s when s.StartsWith("inspect") => FakeRunner.Ok(Inspect(status, null, 0, exit, "ghcr.io/org/app:2", startedAt: "2026-12-25T10:00:05.123456789Z")),
+        var s when s.StartsWith("logs") => logs ?? FakeRunner.Ok(),
+        _ => FakeRunner.Ok()
+    });
+
+    [Fact]
+    public async Task Exit_code_zero_is_success_only_for_one_shot()
+    {
+        Assert.True(Assert.Single(await Create(JobRunner("exited", 0)).ApplyAsync(OneShot(), Img(), Timeout, CancellationToken.None)).Success);
+        Assert.False(Assert.Single(await Create(JobRunner("exited", 0)).ApplyAsync(Compose(), Img(), Timeout, CancellationToken.None)).Success);
+    }
+
+    [Fact]
+    public async Task One_shot_failure_includes_masked_log_of_the_last_start()
+    {
+        var runner = JobRunner("exited", 1, new ProcessResult(0, "Applying migrations", "connection timed out; Password=hunter2", false));
+        var r = Assert.Single(await Create(runner).ApplyAsync(OneShot(), Img(), Timeout, CancellationToken.None));
+
+        Assert.Equal(ApplyFailure.OneShotFailed, r.Failure); // текст "timed out" в логе не делает ошибку таймаутом
+        Assert.Contains("exit code 1", r.Message);
+        Assert.Contains("Applying migrations", r.Message);
+        Assert.Contains("connection timed out", r.Message);
+        Assert.DoesNotContain("hunter2", r.Message);
+        Assert.Contains("logs --tail 50 --since 2026-12-25T10:00:04.123Z abc123def456", runner.Calls);
+    }
+
+    [Fact]
+    public async Task One_shot_log_failure_keeps_the_original_error()
+    {
+        var r = Assert.Single(await Create(JobRunner("exited", 1, FakeRunner.Err("logging driver does not support reading")))
+            .ApplyAsync(OneShot(), Img(), Timeout, CancellationToken.None));
+        Assert.Equal(ApplyFailure.OneShotFailed, r.Failure);
+        Assert.Contains("exit code 1", r.Message);
+        Assert.DoesNotContain("logging driver", r.Message);
+    }
+
+    [Fact]
+    public async Task One_shot_timeout_includes_log_and_does_not_touch_the_container()
+    {
+        var runner = JobRunner("running", 0, FakeRunner.Ok("step 1 of 9"));
+        var r = Assert.Single(await Create(runner).ApplyAsync(OneShot(), Img(), TimeSpan.FromMilliseconds(100), CancellationToken.None));
+        Assert.Equal(ApplyFailure.Timeout, r.Failure);
+        Assert.Contains("step 1 of 9", r.Message);
+        Assert.DoesNotContain(runner.Calls, c => c.Contains("stop") || c.Contains("rm") || c.Contains("kill"));
+    }
+
     [Fact]
     public async Task Validate_uses_quiet_config_check()
     {

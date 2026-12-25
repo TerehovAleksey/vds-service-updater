@@ -75,6 +75,44 @@ public static class ReadinessWaiter
     }
 
     /// <summary>
+    /// Compose, одноразовый сервис. Успех: все контейнеры на ожидаемом образе завершились с кодом 0.
+    /// Образ проверяется до кода завершения, иначе за результат можно принять старый контейнер.
+    /// </summary>
+    public static async Task<WaitResult> WaitForCompletionAsync(
+        Func<CancellationToken, Task<IReadOnlyList<ContainerState>>> getStates,
+        string expectedImage, TimeSpan timeout, TimeSpan poll, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
+
+        while (true)
+        {
+            string last;
+            ContainerState? pending = null;
+            // Контейнеры от `docker compose run` не относятся к этому запуску.
+            var states = (await getStates(ct)).Where(s => !s.OneOff).ToList();
+            var wrong = states.FirstOrDefault(s => s.Image != expectedImage);
+
+            if (states.Count == 0) last = "no service containers found";
+            else if (wrong is not null) last = $"container is using image '{wrong.Image}', expected '{expectedImage}'";
+            else
+            {
+                var failed = states.FirstOrDefault(s => s.Status == "dead" || (s.Status == "exited" && s.ExitCode != 0));
+                if (failed is not null)
+                    return new(ApplyFailure.OneShotFailed,
+                        $"One-shot container {Short(failed.Id)} failed (state {failed.Status}, exit code {failed.ExitCode}).", failed);
+
+                pending = states.FirstOrDefault(s => s.Status != "exited");
+                if (pending is null) return new(ApplyFailure.None, "One-shot service completed.");
+                last = $"container {Short(pending.Id)} has not completed (state {pending.Status}, restarts {pending.RestartCount})";
+            }
+
+            if (clock.Elapsed >= timeout)
+                return new(ApplyFailure.Timeout, $"Timed out waiting for the one-shot service to complete: {last}.", pending);
+            await Task.Delay(poll, ct);
+        }
+    }
+
+    /// <summary>
     /// Swarm. Ждём финальное состояние UpdateStatus именно нового обновления (StartedAt отличается от
     /// значения до обновления), иначе можно принять за результат старое "completed".
     /// </summary>

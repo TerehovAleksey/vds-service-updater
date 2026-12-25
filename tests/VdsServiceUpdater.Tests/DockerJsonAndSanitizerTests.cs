@@ -17,6 +17,16 @@ public class DockerJsonTests
     }
 
     [Fact]
+    public void Parses_start_time_and_compose_run_label()
+    {
+        var c = DockerJson.ParseContainers(
+            """[{"Id":"a","State":{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-25T10:00:00.5Z"},"Config":{"Image":"app:2","Labels":{"com.docker.compose.oneoff":"True"}}}]""").Single();
+        Assert.Equal("2026-12-25T10:00:00.5Z", c.StartedAt);
+        Assert.True(c.OneOff);
+        Assert.False(DockerJson.ParseContainers(DockerTestData.Inspect("exited", null, 0, 0, "app:2")).Single().OneOff);
+    }
+
+    [Fact]
     public void Empty_output_means_no_containers() =>
         Assert.Empty(DockerJson.ParseContainers("  "));
 

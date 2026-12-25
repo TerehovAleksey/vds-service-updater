@@ -30,6 +30,16 @@ public class UpdaterOptionsValidatorTests
     }
 
     [Fact]
+    public void One_shot_patterns_are_valid_for_compose_and_ignore_case()
+    {
+        var o = Valid();
+        o.Targets[0].OneShot.Add("migrat*");
+        Assert.Null(Failure(o));
+        Assert.True(o.Targets[0].IsOneShot("Migrator"));
+        Assert.False(o.Targets[0].IsOneShot("app"));
+    }
+
+    [Fact]
     public void Invalid_configurations_are_rejected_with_a_helpful_message()
     {
         var cases = new Dictionary<string, (Action<UpdaterOptions> Break, string Expected)>
@@ -51,6 +61,8 @@ public class UpdaterOptionsValidatorTests
             ["stack without name"] = (o => o.Targets[0].Type = TargetType.Stack, "StackName"),
             ["path traversal in name"] = (o => o.Targets[0].Name = "../x", "Name may contain"),
             ["blank protected mask"] = (o => o.Targets[0].Protected.Add(""), "Protected"),
+            ["blank one-shot mask"] = (o => o.Targets[0].OneShot.Add(" "), "OneShot contains an empty pattern"),
+            ["one-shot in stack"] = (o => { o.Targets[0].Type = TargetType.Stack; o.Targets[0].StackName = "s"; o.Targets[0].OneShot.Add("job"); }, "OneShot is supported only"),
         };
 
         foreach (var (name, (breakIt, expected)) in cases)

@@ -72,6 +72,8 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
         {
             try
             {
+                if (t.IsOneShot(service)) return await WaitOneShotAsync(t, service, images[service], remaining, ct);
+
                 var w = await ReadinessWaiter.WaitForContainersAsync(
                     c => docker.GetComposeContainersAsync(t, service, c), images[service],
                     remaining(), stability, PollInterval, ct);
@@ -80,6 +82,34 @@ public sealed class ServiceDeployer(DockerCli docker, IOptions<UpdaterOptions> o
             catch (DockerCommandException ex) { return new ServiceApplyResult(service, ApplyFailure.Failed, ex.Message); }
         });
         return await Task.WhenAll(tasks);
+    }
+
+    private async Task<ServiceApplyResult> WaitOneShotAsync(
+        TargetOptions t, string service, string image, Func<TimeSpan> remaining, CancellationToken ct)
+    {
+        var w = await ReadinessWaiter.WaitForCompletionAsync(
+            c => docker.GetComposeContainersAsync(t, service, c), image, remaining(), PollInterval, ct);
+        if (w.Success || w.Container is null) return new ServiceApplyResult(service, w.Failure, w.Message);
+
+        var logs = await docker.LogsAsync(w.Container, ct);
+        if (!logs.Success)
+        {
+            logger.LogWarning("Failed to read logs of container {Container}: {Error}", w.Container.Id, Describe("docker logs failed", logs));
+            return new ServiceApplyResult(service, w.Failure, w.Message);
+        }
+        // docker logs разделяет потоки; stderr последним, чтобы при обрезке остались ошибки.
+        var output = OutputSanitizer.Prepare($"{logs.StdOut.Trim()}\n{logs.StdErr.Trim()}", [options.Value.Auth.Token]);
+        return new ServiceApplyResult(service, w.Failure, output.Length == 0 ? w.Message : $"{w.Message} Container log: {output}");
+    }
+
+    /// <summary>Сервисы из списка, контейнеры которых ещё работают: `up` пересоздал бы их и оборвал задачу.</summary>
+    public async Task<IReadOnlyList<string>> GetRunningAsync(TargetOptions t, IEnumerable<string> services, CancellationToken ct)
+    {
+        var running = new List<string>();
+        foreach (var service in services)
+            if ((await docker.GetComposeContainersAsync(t, service, ct)).Any(c => c.Status is "running" or "restarting" or "paused"))
+                running.Add(service);
+        return running;
     }
 
     // ---------------- swarm ----------------

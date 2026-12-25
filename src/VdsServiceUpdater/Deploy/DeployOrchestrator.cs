@@ -238,6 +238,7 @@ public sealed class DeployOrchestrator(
     private static string CodeOf(ApplyFailure failure) => failure switch
     {
         ApplyFailure.Timeout => "timeout",
+        ApplyFailure.OneShotFailed => "one_shot_failed",
         _ => "apply_failed"
     };
 
