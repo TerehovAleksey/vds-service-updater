@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using VdsServiceUpdater.Compose;
@@ -9,12 +8,18 @@ using VdsServiceUpdater.Options;
 
 namespace VdsServiceUpdater.Tests;
 
-/// <summary>Имитация docker compose: `up` читает image из файла на диске, как настоящий compose.</summary>
+/// <summary>Имитация docker compose: `up` читает image из файла на диске, как настоящий compose. Состояние хранится по сервисам.</summary>
 internal sealed class FakeCompose
 {
-    private static readonly Regex ImageRx = new(@"image:\s*(\S+)");
+    private const string InitialImage = "ghcr.io/org/app:1.0";
+    private readonly Dictionary<string, string> _images = new();
 
-    public string Running = "ghcr.io/org/app:1.0";
+    public string Running => ImageOf("app");
+    public string ImageOf(string service) => _images.GetValueOrDefault(service, InitialImage);
+
+    /// <summary>(сервис, образ) → состояние и код завершения; null = решает StatusFor.</summary>
+    public Func<string, string, (string Status, int Exit)?> StateFor = (_, _) => null;
+    public bool PsFails;
     public Func<string, string> StatusFor = _ => "running";
     public Func<string, string?> HealthFor = _ => null;
     public bool InvalidConfig;
@@ -29,8 +34,10 @@ internal sealed class FakeCompose
         if (a[0] == "image" && a[1] == "rm") return ImageRemoveResult;
         if (a[0] == "inspect")
         {
-            var status = StatusFor(Running);
-            return FakeRunner.Ok(DockerTestData.Inspect(status, HealthFor(Running), 0, status == "exited" ? 1 : 0, Running));
+            var service = a[1]["id-".Length..];
+            var image = ImageOf(service);
+            var (status, exit) = StateFor(service, image) ?? (StatusFor(image), StatusFor(image) == "exited" ? 1 : 0);
+            return FakeRunner.Ok(DockerTestData.Inspect(status, HealthFor(image), 0, exit, image, a[1]));
         }
         if (a[0] != "compose") return FakeRunner.Ok();
         if (a.Contains("config")) return InvalidConfig ? FakeRunner.Err("services.app Additional property is not allowed") : FakeRunner.Ok();
@@ -38,10 +45,11 @@ internal sealed class FakeCompose
         if (a.Contains("up"))
         {
             OnUp?.Invoke();
-            Running = ImageRx.Match(File.ReadAllText(a[2])).Groups[1].Value.Trim('"');
+            var file = ComposeFileScanner.Scan(File.ReadAllText(a[2])).ToDictionary(s => s.Service, s => s.RawValue);
+            foreach (var service in a.SkipWhile(x => x != "--no-build").Skip(1)) _images[service] = file[service];
             return FakeRunner.Ok();
         }
-        if (a.Contains("ps")) return FakeRunner.Ok("abc123def456\n");
+        if (a.Contains("ps")) return PsFails ? FakeRunner.Err("Cannot connect to the Docker daemon") : FakeRunner.Ok($"id-{a[^1]}\n");
         return FakeRunner.Ok();
     }
 }
@@ -350,5 +358,161 @@ public class DeployOrchestratorTests
         Assert.Equal(Harness.DefaultYaml, h.Yaml);
         using var again = h.Locks.TryAcquire(h.ComposeFile);
         Assert.NotNull(again);
+    }
+
+    // ---------- one-shot ----------
+
+    private const string JobYaml = "services:\n  job:\n    image: ghcr.io/org/app:1.0 # migrations\n";
+    private const string MixedYaml = "services:\n  app:\n    image: ghcr.io/org/app:1.0\n  job:\n    image: ghcr.io/org/app:1.0\n";
+
+    /// <summary>Задача job: на 1.0 завершена с кодом 0, на 2.0 в заданном состоянии. Остальные сервисы работают.</summary>
+    private static Harness JobHarness(string status, int exit, string yaml = JobYaml, bool rollback = true, int timeoutSeconds = 5)
+    {
+        var h = new Harness(yaml, rollback, timeoutSeconds: timeoutSeconds);
+        h.Options.Targets[0].OneShot.Add("job");
+        h.Docker.StateFor = (s, img) => s != "job" ? null : img.EndsWith(":2.0") ? (status, exit) : ("exited", 0);
+        return h;
+    }
+
+    private static List<string> Ups(Harness h) => h.Docker.Runner.Calls.Where(c => c.Contains(" up ")).ToList();
+    private static ServiceReport Report(DeployOutcome o, string service) => o.Body.Results.Single(r => r.Service == service);
+
+    [Fact]
+    public async Task One_shot_success_is_updated()
+    {
+        using var h = JobHarness("exited", 0);
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((200, "updated"), (o.StatusCode, o.Body.Status));
+        Assert.Equal("updated", Report(o, "job").Status);
+        Assert.Contains("app:2.0 # migrations", h.Yaml);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task One_shot_failure_restores_tag_does_not_rerun_and_can_be_retried(bool rollback)
+    {
+        using var h = JobHarness("exited", 1, rollback: rollback);
+        h.Options.Targets[0].CleanupNewImagesAfterRollback = true;
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((500, "one_shot_failed"), (o.StatusCode, o.Body.Code));
+        var r = Report(o, "job");
+        Assert.Equal(("failed", "one_shot_failed"), (r.Status, r.Code));
+        Assert.Contains("exit code 1", o.Body.Message);
+        Assert.Contains("was not rerun", o.Body.Message);
+        Assert.Equal(JobYaml, h.Yaml);
+        Assert.Single(Ups(h));
+        Assert.Null(o.Body.Cleanup);
+
+        h.Docker.StateFor = (_, _) => ("exited", 0);
+        o = await h.Deploy("ghcr.io/org/app:2.0");
+        Assert.Equal((200, "updated"), (o.StatusCode, o.Body.Status));
+        Assert.Equal(2, Ups(h).Count);
+    }
+
+    [Fact]
+    public async Task One_shot_timeout_is_504_and_container_is_left_alone()
+    {
+        using var h = JobHarness("running", 0, timeoutSeconds: 1);
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((504, "timeout"), (o.StatusCode, o.Body.Code));
+        Assert.Equal("failed", Report(o, "job").Status);
+        Assert.Equal(JobYaml, h.Yaml);
+        Assert.Single(Ups(h));
+        Assert.DoesNotContain(h.Docker.Runner.Calls, c => c.Contains(" stop") || c.Contains(" rm") || c.Contains(" down"));
+
+        // Задача ещё идёт: повтор не должен её оборвать.
+        o = await h.Deploy("ghcr.io/org/app:2.0");
+        Assert.Equal((409, "one_shot_running"), (o.StatusCode, o.Body.Code));
+        Assert.Single(Ups(h));
+    }
+
+    [Theory]
+    [InlineData("running")]
+    [InlineData("restarting")]
+    [InlineData("paused")]
+    public async Task Running_one_shot_is_409_and_nothing_changes(string status)
+    {
+        using var h = JobHarness("exited", 0);
+        h.Docker.StateFor = (_, _) => (status, 0);
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((409, "one_shot_running"), (o.StatusCode, o.Body.Code));
+        Assert.Equal(JobYaml, h.Yaml);
+        Assert.Empty(Ups(h));
+        Assert.False(Directory.Exists(h.BackupDir));
+        using var free = h.Locks.TryAcquire(h.ComposeFile);
+        Assert.NotNull(free);
+    }
+
+    [Fact]
+    public async Task Failed_running_check_is_a_structured_500_and_nothing_changes()
+    {
+        using var h = JobHarness("exited", 0);
+        h.Docker.PsFails = true;
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((500, "one_shot_check_failed"), (o.StatusCode, o.Body.Code));
+        Assert.Contains("Cannot connect", o.Body.Message);
+        Assert.Equal(JobYaml, h.Yaml);
+        Assert.Empty(Ups(h));
+    }
+
+    [Fact]
+    public async Task Mixed_one_shot_failure_rolls_back_only_the_regular_service()
+    {
+        using var h = JobHarness("exited", 1, MixedYaml);
+        h.Options.Targets[0].CleanupNewImagesAfterRollback = true;
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((500, "one_shot_failed"), (o.StatusCode, o.Body.Code));
+        Assert.Contains("One-shot container", o.Body.Message); // причина, а не «откачен вместе с другими»
+        Assert.Equal("rolled_back", Report(o, "app").Status);
+        Assert.Equal("failed", Report(o, "job").Status);
+        Assert.Equal(MixedYaml, h.Yaml);
+        Assert.EndsWith(" --no-build app", Ups(h)[1]);
+        Assert.Equal(2, Ups(h).Count);
+        Assert.Null(o.Body.Cleanup); // образ держит завершённый контейнер задачи
+    }
+
+    [Fact]
+    public async Task Mixed_regular_failure_keeps_completed_work_of_the_one_shot()
+    {
+        using var h = JobHarness("exited", 0, MixedYaml);
+        h.Docker.StatusFor = img => img.EndsWith(":2.0") ? "exited" : "running";
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((500, "deploy_failed"), (o.StatusCode, o.Body.Code));
+        Assert.Contains("stopped", o.Body.Message);
+        Assert.Equal("rolled_back", Report(o, "app").Status);
+        Assert.Equal("rolled_back", Report(o, "job").Status);
+        Assert.Contains("was not undone", Report(o, "job").Message);
+        Assert.EndsWith(" --no-build app", Ups(h)[1]);
+        Assert.Equal(MixedYaml, h.Yaml);
+    }
+
+    [Fact]
+    public async Task Mixed_one_shot_failure_without_rollback_restores_only_the_one_shot_tag()
+    {
+        using var h = JobHarness("exited", 1, MixedYaml, rollback: false);
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+
+        Assert.Equal((500, "one_shot_failed"), (o.StatusCode, o.Body.Code));
+        Assert.Equal("updated", Report(o, "app").Status);
+        Assert.Equal("services:\n  app:\n    image: ghcr.io/org/app:2.0\n  job:\n    image: ghcr.io/org/app:1.0\n", h.Yaml);
+        Assert.Single(Ups(h));
+    }
+
+    [Fact]
+    public async Task Failed_rollback_of_a_regular_service_has_priority()
+    {
+        using var h = JobHarness("exited", 1, MixedYaml);
+        h.Docker.StatusFor = _ => "exited";
+        var o = await h.Deploy("ghcr.io/org/app:2.0");
+        Assert.Equal((500, "rollback_failed"), (o.StatusCode, o.Body.Code));
+        Assert.Contains("Rollback failed", o.Body.Message);
     }
 }

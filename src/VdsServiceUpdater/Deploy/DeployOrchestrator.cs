@@ -12,12 +12,16 @@ namespace VdsServiceUpdater.Deploy;
 /// 1) план без блокировок (какие цели и сервисы затронуты); 2) блокировка файлов (занято = 409);
 /// 3) под блокировкой: перечитать, изменить YAML, бэкап, запись, `compose config`, применение, ожидание;
 /// 4) при неудаче: восстановить файл и повторно применить прежние образы.
+/// Одноразовые сервисы (OneShot) при неудаче не перезапускаются на прежнем образе: возвращается только тег.
 /// Токен отмены должен быть токеном остановки приложения, а не запроса: обрыв клиента деплой не прерывает.
 /// </summary>
 public sealed class DeployOrchestrator(
     ComposeFileStore store, ServiceDeployer deployer, TargetLocks locks,
     IOptions<UpdaterOptions> options, ILogger<DeployOrchestrator> logger)
 {
+    private const string OneShotRestoredNote = " The previous image tag was restored; the one-shot service was not rerun.";
+    private const string OneShotNotRestoredNote = " The previous image tag could not be restored; restore it manually before retrying.";
+
     public async Task<DeployOutcome> DeployAsync(ImageReference image, bool dryRun, CancellationToken ct)
     {
         var clock = Stopwatch.StartNew();
@@ -77,6 +81,26 @@ public sealed class DeployOrchestrator(
                 held.Add(l);
             }
 
+            // Проверяем все цели до изменения первой: `up` пересоздал бы работающий контейнер и оборвал задачу.
+            foreach (var (t, edit) in toExecute)
+            {
+                var oneShot = edit.Changes.Where(c => c.Outcome == ServiceOutcome.Updated && t.IsOneShot(c.Service)).Select(c => c.Service).ToList();
+                if (oneShot.Count == 0) continue;
+
+                IReadOnlyList<string> running;
+                try { running = await deployer.GetRunningAsync(t, oneShot, ct); }
+                catch (DockerCommandException ex)
+                {
+                    var reason = OutputSanitizer.Prepare(ex.Message, [options.Value.Auth.Token]);
+                    logger.LogError("Failed to check one-shot services of target {Target}: {Reason}", t.Name, reason);
+                    return Build(500, "error", "one_shot_check_failed",
+                        $"Could not check whether one-shot services of target '{t.Name}' are running; nothing was changed. {reason}", [], warnings, clock);
+                }
+                if (running.Count > 0)
+                    return Build(409, "error", "one_shot_running",
+                        $"One-shot service '{running[0]}' of target '{t.Name}' is still running. Retry after it completes.", [], warnings, clock);
+            }
+
             // ---- 3. выполнение ----
             var budget = TimeSpan.FromSeconds(cfg.WaitTimeoutSeconds);
             TimeSpan Remaining() => budget - clock.Elapsed;
@@ -109,7 +133,6 @@ public sealed class DeployOrchestrator(
             if (updated.Count == 0) return reports; // изменилось между планом и блокировкой
 
             var newImages = updated.ToDictionary(c => c.Service, c => c.NewImage);
-            var oldImages = updated.ToDictionary(c => c.Service, c => c.PreviousImage);
 
             backup = store.Backup(t.Name, t.File);
             store.WriteAtomic(t.File, edit.Content, snap.HasBom, snap.Sha256);
@@ -141,15 +164,36 @@ public sealed class DeployOrchestrator(
             foreach (var r in results.Where(r => !r.Success))
                 Mark(reports, r.Service, x => x with { Status = "failed", Code = CodeOf(r.Failure), Message = r.Message });
 
-            if (!cfg.RollbackOnFailure) return reports;
+            var failedServices = results.Where(r => !r.Success).Select(r => r.Service).ToHashSet();
+            var oneShot = updated.Where(c => t.IsOneShot(c.Service)).ToList();
+            var regular = updated.Except(oneShot).ToList();
+            var failedOneShot = oneShot.Where(c => failedServices.Contains(c.Service)).ToList();
 
-            // ---- 4. откат: файл + прежние образы ----
+            if (!cfg.RollbackOnFailure)
+            {
+                // Тег упавшей одноразовой задачи возвращаем всегда: иначе повтор запроса ответит unchanged и не запустит её.
+                if (failedOneShot.Count > 0)
+                {
+                    var restored = TryRestoreTags(t, image, snap, edit, failedOneShot);
+                    foreach (var c in failedOneShot)
+                        Mark(reports, c.Service, x => x with { Message = x.Message + (restored ? OneShotRestoredNote : OneShotNotRestoredNote) });
+                }
+                return reports;
+            }
+
+            // ---- 4. откат: файл + прежние образы (одноразовые сервисы не запускаем) ----
             logger.LogWarning("Deployment to {Target} failed; rolling back to the previous images", t.Name);
             store.Restore(backup, t.File);
+            foreach (var c in oneShot)
+                Mark(reports, c.Service, x => failedServices.Contains(c.Service)
+                    ? x with { Message = x.Message + OneShotRestoredNote }
+                    : x with { Status = "rolled_back", Message = "The previous image tag was restored; the work completed by the one-shot service was not undone." });
+
+            var oldImages = regular.ToDictionary(c => c.Service, c => c.PreviousImage);
             var rollback = (await deployer.ApplyAsync(t, oldImages, TimeSpan.FromSeconds(cfg.WaitTimeoutSeconds), ct))
                 .ToDictionary(r => r.Service);
 
-            foreach (var c in updated)
+            foreach (var c in regular)
             {
                 var ok = rollback.TryGetValue(c.Service, out var rr) && rr.Success;
                 if (!ok) logger.LogError("Rollback failed for service {Target}/{Service}: {Message}", t.Name, c.Service, rr?.Message);
@@ -159,8 +203,9 @@ public sealed class DeployOrchestrator(
                     Message = ok ? x.Message ?? "Rolled back with the other services in the target." : $"Rollback failed: {rr?.Message}"
                 });
             }
-            if (t.CleanupNewImagesAfterRollback && updated.All(c => rollback.TryGetValue(c.Service, out var rr) && rr.Success))
-                await CleanupImagesAsync(t, updated.Select(c => c.NewImage), cleanup, ct);
+            // Новый образ у всех сервисов запроса один; если его держит завершённый одноразовый контейнер, не удаляем.
+            if (t.CleanupNewImagesAfterRollback && oneShot.Count == 0 && regular.All(c => rollback.TryGetValue(c.Service, out var rr) && rr.Success))
+                await CleanupImagesAsync(t, regular.Select(c => c.NewImage), cleanup, ct);
             return reports;
         }
         catch (OperationCanceledException)
@@ -206,6 +251,26 @@ public sealed class DeployOrchestrator(
         }
     }
 
+    /// <summary>Возвращает прежние теги только указанным сервисам, остальные правки файла сохраняет.</summary>
+    private bool TryRestoreTags(TargetOptions t, ImageReference image, FileSnapshot original, EditResult edit, IReadOnlyList<ServiceChange> services)
+    {
+        try
+        {
+            var current = store.Read(t.File);
+            if (current.Text != edit.Content)
+                throw new ComposeFileException("file_changed", $"File {t.File} changed during deployment.");
+            // Та же правка исходного файла, но без указанных сервисов.
+            var partial = ComposeImageEditor.Apply(original.Text, image, [.. t.Protected, .. services.Select(c => c.Service)]);
+            store.WriteAtomic(t.File, partial.Content, original.HasBom, current.Sha256);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to restore one-shot image tags in {File}. Restore them manually.", t.File);
+            return false;
+        }
+    }
+
     private void TryRestore(string? backup, string file)
     {
         if (backup is null) return;
@@ -247,14 +312,19 @@ public sealed class DeployOrchestrator(
         var failed = reports.Where(r => r.Status is "failed" or "rolled_back" or "rollback_failed").ToList();
         if (failed.Count > 0)
         {
-            var message = failed.Select(r => r.Message).FirstOrDefault(m => !string.IsNullOrEmpty(m));
+            // Сообщение берём у сервиса-причины; у откаченных «за компанию» нет Code.
+            string? MessageOf(Func<ServiceReport, bool> cause) =>
+                failed.Where(cause).Concat(failed.Where(r => r.Code is not null)).Concat(failed)
+                    .Select(r => r.Message).FirstOrDefault(m => !string.IsNullOrEmpty(m));
             if (failed.Any(r => r.Status == "rollback_failed"))
-                return (500, "failed", "rollback_failed", "Deployment failed and rollback also failed; manual intervention is required. " + message);
+                return (500, "failed", "rollback_failed", "Deployment failed and rollback also failed; manual intervention is required. " + MessageOf(r => r.Status == "rollback_failed"));
             if (failed.All(r => r.Code == "unsupported_format"))
-                return (422, "failed", "unsupported_format", message);
+                return (422, "failed", "unsupported_format", MessageOf(_ => true));
+            if (failed.Any(r => r.Code == "one_shot_failed"))
+                return (500, "failed", "one_shot_failed", MessageOf(r => r.Code == "one_shot_failed"));
             if (failed.Any(r => r.Code == "timeout"))
-                return (504, "failed", "timeout", message);
-            return (500, "failed", "deploy_failed", message);
+                return (504, "failed", "timeout", MessageOf(r => r.Code == "timeout"));
+            return (500, "failed", "deploy_failed", MessageOf(r => r.Code is not null));
         }
 
         if (!reports.Any(r => r.Status is "updated" or "unchanged" or "planned"))
