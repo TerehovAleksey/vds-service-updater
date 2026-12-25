@@ -1,3 +1,5 @@
+using VdsServiceUpdater.Compose;
+
 namespace VdsServiceUpdater.Options;
 
 public enum TargetType { Compose, Stack }
@@ -69,8 +71,12 @@ public sealed class TargetOptions
     public StackApplyMode ApplyMode { get; set; } = StackApplyMode.ServiceUpdate;
     /// <summary>Glob-маски имён сервисов, которые никогда не обновляются.</summary>
     public List<string> Protected { get; set; } = new();
+    /// <summary>Glob-маски одноразовых сервисов (миграции): успех = завершение с кодом 0. Только для Compose.</summary>
+    public List<string> OneShot { get; set; } = new();
     /// <summary>Удалять старые ссылки образов после успешного применения.</summary>
     public bool CleanupOldImagesAfterSuccess { get; set; }
     /// <summary>Удалять новые ссылки образов после успешного отката.</summary>
     public bool CleanupNewImagesAfterRollback { get; set; }
+
+    public bool IsOneShot(string service) => OneShot.Any(p => GlobMatcher.IsMatch(p, service));
 }

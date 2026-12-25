@@ -5,6 +5,7 @@ Webhook service for deploying container images from CI/CD. Send an image tag to 
 ## Features
 
 - Docker Compose deployments and Docker Swarm service updates.
+- One-shot Compose services, such as database migrations, that are expected to exit with code 0.
 - Dry-run requests, per-file deployment locks, backups, and automatic rollback.
 - Optional per-target cleanup of image references after successful deployment or rollback.
 - YAML edits that preserve comments, quotes, whitespace, line endings, BOM, and unrelated content.
@@ -86,7 +87,7 @@ The complete example is [`deploy/updater.example.json`](deploy/updater.example.j
 | `Security:MaxBodyBytes` | Maximum request body (`256`–`65536` bytes; default `4096`). |
 | `Targets` | Deployment targets; at least one is required. See below. |
 
-Each target has a unique `Name` (letters, numbers, `.`, `_`, `-`; max 64 characters), `Type` (`Compose` or `Stack`), an absolute `File` path, optional `StackName`, and optional `Protected` service-name glob patterns. Protected patterns are case-insensitive. Set `CleanupOldImagesAfterSuccess` and/or `CleanupNewImagesAfterRollback` to `true` to enable per-target best-effort cleanup (both are disabled by default). After a successful deployment the first option attempts to remove the previous image references for services changed by the request; after a successful rollback the second attempts to remove the requested/new references instead. It invokes only `docker image rm -- <exact-reference>`, without force, and never runs `docker image prune`. Docker may refuse removal when an image is still used by a container or another tag; cleanup failures are reported but do not change deployment status. In Swarm, removal applies only to the daemon configured for the updater; it does not attempt cleanup on worker nodes. For `Stack` targets, `StackName` is required. `ApplyMode` for Swarm is `ServiceUpdate` by default; `StackDeploy` deploys the entire stack from the YAML file and is experimental.
+Each target has a unique `Name` (letters, numbers, `.`, `_`, `-`; max 64 characters), `Type` (`Compose` or `Stack`), an absolute `File` path, optional `StackName`, and optional `Protected` service-name glob patterns. Protected patterns are case-insensitive. Set `CleanupOldImagesAfterSuccess` and/or `CleanupNewImagesAfterRollback` to `true` to enable per-target best-effort cleanup (both are disabled by default). After a successful deployment the first option attempts to remove the previous image references for services changed by the request; after a successful rollback the second attempts to remove the requested/new references instead. It invokes only `docker image rm -- <exact-reference>`, without force, and never runs `docker image prune`. Docker may refuse removal when an image is still used by a container or another tag; cleanup failures are reported but do not change deployment status. In Swarm, removal applies only to the daemon configured for the updater; it does not attempt cleanup on worker nodes. `OneShot` lists service-name glob patterns (case-insensitive, `Compose` targets only) for services that run to completion; see [One-shot services](#one-shot-services). For `Stack` targets, `StackName` is required. `ApplyMode` for Swarm is `ServiceUpdate` by default; `StackDeploy` deploys the entire stack from the YAML file and is experimental.
 
 Example target settings in environment variables:
 
@@ -97,6 +98,7 @@ Updater__Targets__0__File: /opt/stacks/main/compose.yml
 Updater__Targets__0__StackName: main
 Updater__Targets__0__Protected__0: postgres*
 Updater__Targets__0__Protected__1: "*-db"
+Updater__Targets__0__OneShot__0: migrator
 Updater__Targets__0__CleanupOldImagesAfterSuccess: true
 Updater__Targets__0__CleanupNewImagesAfterRollback: true
 ```
@@ -130,12 +132,12 @@ The image must include a tag; digests are not accepted in the request. The updat
 | `401` | Missing or invalid token. |
 | `403` | Image is not allowed, or all matching services are protected. |
 | `404` | No matching service was found. |
-| `409` | Another deployment is already working on a target file. |
+| `409` | Another deployment is already working on a target file (`deploy_in_progress`), or a previous run of a one-shot service has not completed (`one_shot_running`). |
 | `413` | Request body exceeds `Security:MaxBodyBytes`. |
 | `422` | Invalid or untagged image, forbidden `latest`/digest, or matching image in YAML cannot be safely updated (for example, variable-tagged or digest-pinned image). |
 | `429` | Client IP exceeded the API rate limit. A `Retry-After` header may be present. |
-| `500` | Deployment failed, or rollback failed. A failed rollback requires manual intervention. |
-| `504` | Deployment timed out. |
+| `500` | Deployment failed (`deploy_failed`), a one-shot service failed (`one_shot_failed`), its state could not be checked (`one_shot_check_failed`), or rollback failed (`rollback_failed`). A failed rollback requires manual intervention. |
+| `504` | Deployment timed out. A one-shot service may still be running. |
 
 Successful response:
 
@@ -190,11 +192,30 @@ Unauthenticated health endpoint:
 - Unsafe YAML layouts are rejected rather than guessed: examples include flow-style service mappings, quoted `image` keys, YAML anchors/aliases on the image value, block scalars, and multiple YAML documents. YAML merge keys are not expanded for discovery, so an image supplied only through a merge key is not matched.
 - The file is backed up before an atomic replacement. The updater checks that the file has not changed since it was read; if it has, the write is rejected. Keep the backup directory persistent. Replacing a file via rename may change its owner to the updater process user.
 - Targets are processed sequentially. A failure in one target does not undo a successful deployment in another target.
-- Compose runs `docker compose pull` and `docker compose up -d --no-deps --no-build` for affected services. Services must remain healthy, or stable for `StabilitySeconds` when there is no health check. Containers that exit successfully as one-shot jobs are not supported.
+- Compose runs `docker compose pull` and `docker compose up -d --no-deps --no-build` for affected services. Services must remain healthy, or stable for `StabilitySeconds` when there is no health check. A service that is expected to exit must be listed in `OneShot`; otherwise its exit is a failure.
 - Swarm `ServiceUpdate` runs `docker service update` with registry auth and rollback-on-failure. `StackDeploy` runs `docker compose config` and deploys the full stack; this mode is experimental and depends on the Docker CLI/Compose version.
 - Reusing a tag after pushing different image contents is not reliable: Docker may not pull the new contents. Prefer immutable image tags.
 - Deployment is synchronous. `WaitTimeoutSeconds` is the overall budget for targets in a request; rollback receives its own timeout budget. Client disconnects do not cancel an in-progress deployment. On application shutdown, the updater attempts to restore a changed file.
 - If nginx or another proxy fronts the service, set its read timeout above `WaitTimeoutSeconds`, with extra time for rollback (up to roughly twice the timeout). A proxy timeout may end the client request while deployment continues.
+
+### One-shot services
+
+Services matching a target's `OneShot` patterns are successful when their container exits with code 0. `StabilitySeconds` and health checks do not apply to them.
+
+| Situation | Service result | HTTP |
+|---|---|---|
+| Exited with code 0 | `updated` | `200` |
+| Exited with another code | `failed`, `one_shot_failed` | `500` |
+| Not completed within `WaitTimeoutSeconds` | `failed`, `timeout` | `504` |
+| Previous run is still active | nothing is changed, `one_shot_running` | `409` |
+
+- After a failure or timeout, the previous image tag is restored in the file, even when `RollbackOnFailure` is `false`, so repeating the request runs the service again. The previous image is not started, and completed work is not undone.
+- The message includes the last 50 log lines of the container, limited to 1500 characters. Common secret formats are masked, but masking is best-effort: do not print secrets in the job's output, because the response usually ends up in CI logs.
+- On timeout the container keeps running. Until it completes, do not run `docker compose up -d` manually: Compose would recreate the container and interrupt the job.
+- Set `restart: "no"` or `on-failure:N` with a limit. With unlimited `on-failure`, a failing job restarts forever; with `always` or `unless-stopped`, any job does. The result is `504`, and then `409` for every retry.
+- `WaitTimeoutSeconds` must cover the image pull and the longest run. Proxy and CI timeouts must be longer.
+- If a regular service uses the same image, both start at the same time. When either fails, only the regular service is rolled back to the previous image.
+- Swarm targets do not support `OneShot`; configuring it for a `Stack` target fails startup.
 
 ## Security and networking
 

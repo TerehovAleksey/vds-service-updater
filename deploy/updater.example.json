@@ -14,7 +14,8 @@
     "Security": { "RequestsPerMinute": 30, "MaxBodyBytes": 4096 },
     "Targets": [
       { "Name": "main", "Type": "Compose", "File": "/opt/stacks/main/compose.yml",
-        "StackName": "main", "Protected": [ "postgres*", "redis*", "*-db" ] },
+        "StackName": "main", "Protected": [ "postgres*", "redis*", "*-db" ],
+        "OneShot": [ "migrator" ] },
       { "Name": "prod", "Type": "Stack", "File": "/opt/stacks/prod/stack.yml",
         "StackName": "prod", "ApplyMode": "ServiceUpdate", "Protected": [ "db" ] }
     ]

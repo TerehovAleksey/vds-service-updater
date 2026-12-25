@@ -79,6 +79,56 @@ public class ReadinessWaiterTests
         Assert.Contains("restarting", r.Message);
     }
 
+    // ---- one-shot ----
+
+    private static Task<WaitResult> Complete(TimeSpan timeout, params IReadOnlyList<ContainerState>[] steps) =>
+        ReadinessWaiter.WaitForCompletionAsync(Seq(steps), "app:2", timeout, Poll, CancellationToken.None);
+
+    private static readonly TimeSpan Long = TimeSpan.FromSeconds(30);
+
+    [Theory]
+    [InlineData("running")]
+    [InlineData("created")]
+    [InlineData("restarting")]
+    public async Task One_shot_waits_for_exit_code_zero(string first) =>
+        Assert.True((await Complete(Long, [DockerTestData.C(first)], [DockerTestData.C("exited")])).Success);
+
+    [Fact]
+    public async Task One_shot_already_exited_with_zero_is_success() =>
+        Assert.True((await Complete(Long, [[DockerTestData.C("exited")]])).Success);
+
+    [Theory]
+    [InlineData("exited", 3)]
+    [InlineData("dead", 0)]
+    public async Task One_shot_failure_is_immediate(string status, int exit)
+    {
+        var r = await Complete(Long, [[DockerTestData.C(status, exit: exit)]]);
+        Assert.Equal(ApplyFailure.OneShotFailed, r.Failure);
+        Assert.Contains($"exit code {exit}", r.Message);
+        Assert.Equal("c1", r.Container?.Id);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task One_shot_ignores_result_of_the_old_container(int oldExit)
+    {
+        Assert.Equal(ApplyFailure.Timeout, (await Complete(Short, [[DockerTestData.C("exited", image: "app:1", exit: oldExit)]])).Failure);
+        Assert.True((await Complete(Long, [DockerTestData.C("exited", image: "app:1", exit: oldExit)], [DockerTestData.C("exited")])).Success);
+    }
+
+    [Fact]
+    public async Task One_shot_long_running_is_a_timeout_not_success()
+    {
+        var r = await Complete(Short, [[DockerTestData.C("running")]]);
+        Assert.Equal(ApplyFailure.Timeout, r.Failure);
+        Assert.Contains("state running", r.Message);
+    }
+
+    [Fact]
+    public async Task One_shot_ignores_compose_run_containers() =>
+        Assert.True((await Complete(Long, [[DockerTestData.C("exited", image: "app:1", exit: 1, oneOff: true), DockerTestData.C("exited")]])).Success);
+
     // ---- swarm ----
 
     private static Func<CancellationToken, Task<ServiceInfo?>> SvcSeq(params ServiceInfo?[] steps)

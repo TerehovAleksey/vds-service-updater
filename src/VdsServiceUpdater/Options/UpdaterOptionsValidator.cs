@@ -58,6 +58,10 @@ public sealed class UpdaterOptionsValidator : IValidateOptions<UpdaterOptions>
                 e.Add($"{p}: StackName is required when Type is Stack.");
             if (t.Protected.Any(string.IsNullOrWhiteSpace))
                 e.Add($"{p}: Protected contains an empty pattern.");
+            if (t.OneShot.Any(string.IsNullOrWhiteSpace))
+                e.Add($"{p}: OneShot contains an empty pattern.");
+            if (t.Type == TargetType.Stack && t.OneShot.Count > 0)
+                e.Add($"{p}: OneShot is supported only when Type is Compose.");
         }
 
         return e.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(e);

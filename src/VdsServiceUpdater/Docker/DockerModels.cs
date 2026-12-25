@@ -2,12 +2,22 @@ using System.Text.Json;
 
 namespace VdsServiceUpdater.Docker;
 
-public sealed record ContainerState(string Id, string Status, string? Health, int RestartCount, int ExitCode, string? Image);
+/// <param name="StartedAt">Время последнего запуска (RFC 3339) или null.</param>
+/// <param name="OneOff">Контейнер создан через `docker compose run`, а не `up`.</param>
+public sealed record ContainerState(string Id, string Status, string? Health, int RestartCount, int ExitCode, string? Image,
+    string? StartedAt = null, bool OneOff = false);
 
 /// <summary>Образ swarm-сервиса (после обновления вида "name:tag@sha256:...") и состояние последнего обновления.</summary>
 public sealed record ServiceInfo(string? Image, string? UpdateState, string? UpdateStartedAt, string? UpdateMessage);
 
-public sealed record WaitResult(bool Success, string Message);
+/// <summary>Вид ошибки применения. Код ответа выбирается по нему, а не по тексту сообщения.</summary>
+public enum ApplyFailure { None, Failed, Timeout, OneShotFailed }
+
+/// <param name="Container">Контейнер, из-за которого ожидание не удалось (чтобы показать его лог).</param>
+public sealed record WaitResult(ApplyFailure Failure, string Message, ContainerState? Container = null)
+{
+    public bool Success => Failure == ApplyFailure.None;
+}
 
 public sealed class DockerCommandException(string message) : Exception(message);
 
@@ -28,7 +38,10 @@ public static class DockerJson
                 state.TryGetProperty("Health", out var h) && h.ValueKind == JsonValueKind.Object ? Str(h, "Status") : null,
                 el.TryGetProperty("RestartCount", out var rc) && rc.TryGetInt32(out var restarts) ? restarts : 0,
                 state.TryGetProperty("ExitCode", out var ec) && ec.TryGetInt32(out var exit) ? exit : 0,
-                el.TryGetProperty("Config", out var cfg) ? Str(cfg, "Image") : null));
+                el.TryGetProperty("Config", out var cfg) ? Str(cfg, "Image") : null,
+                Str(state, "StartedAt"),
+                cfg.ValueKind == JsonValueKind.Object && cfg.TryGetProperty("Labels", out var labels) &&
+                    string.Equals(Str(labels, "com.docker.compose.oneoff"), "True", StringComparison.OrdinalIgnoreCase)));
         }
         return list;
     }

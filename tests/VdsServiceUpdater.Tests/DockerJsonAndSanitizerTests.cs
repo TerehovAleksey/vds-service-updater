@@ -17,6 +17,16 @@ public class DockerJsonTests
     }
 
     [Fact]
+    public void Parses_start_time_and_compose_run_label()
+    {
+        var c = DockerJson.ParseContainers(
+            """[{"Id":"a","State":{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-25T10:00:00.5Z"},"Config":{"Image":"app:2","Labels":{"com.docker.compose.oneoff":"True"}}}]""").Single();
+        Assert.Equal("2026-12-25T10:00:00.5Z", c.StartedAt);
+        Assert.True(c.OneOff);
+        Assert.False(DockerJson.ParseContainers(DockerTestData.Inspect("exited", null, 0, 0, "app:2")).Single().OneOff);
+    }
+
+    [Fact]
     public void Empty_output_means_no_containers() =>
         Assert.Empty(DockerJson.ParseContainers("  "));
 
@@ -47,6 +57,37 @@ public class OutputSanitizerTests
         Assert.DoesNotContain("hunter2", text);
         Assert.Contains("TOKEN=***", text);
     }
+
+    [Theory]
+    [InlineData("Host=db;Password=abc123;Database=x")]
+    [InlineData("{\"password\":\"abc123\"}")]
+    [InlineData("{\"password\" : \"a\\\"abc123\"}")]
+    [InlineData("{\\\"password\\\":\\\"abc123\\\"}")]
+    [InlineData("POSTGRES_PASSWORD=abc123")]
+    [InlineData("PGPASSWORD=abc123")]
+    [InlineData("Host=db;Pwd=abc123")]
+    [InlineData("postgres://user:abc123@db/app")]
+    [InlineData("postgres://user:p@abc123@db/app")]
+    [InlineData("Authorization: Bearer abc123")]
+    [InlineData("Password='a abc123'")]
+    [InlineData("Password=\"a abc123\"")]
+    [InlineData("Password=\"a\"\"b abc123\"")]
+    public void Masks_secret_formats(string text)
+    {
+        var masked = OutputSanitizer.Mask(text, []);
+        Assert.DoesNotContain("abc123", masked);
+        Assert.Contains("***", masked);
+    }
+
+    [Theory]
+    [InlineData("password authentication failed for user \"app\"")]
+    [InlineData("unauthorized: authentication required")]
+    [InlineData("Applying migration '20261225_AddOrders'. https://host:5000/v2/app@sha256")]
+    public void Keeps_ordinary_text(string text) => Assert.Equal(text, OutputSanitizer.Mask(text, []));
+
+    [Fact]
+    public void Masking_json_keeps_neighbouring_fields() =>
+        Assert.Equal("{\"password\":***,\"user\":\"bob\"}", OutputSanitizer.Mask("{\"password\":\"x\",\"user\":\"bob\"}", []));
 
     [Fact]
     public void Tail_keeps_the_end()

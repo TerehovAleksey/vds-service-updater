@@ -31,10 +31,10 @@ public static class ReadinessWaiter
             {
                 var dead = states.FirstOrDefault(s => s.Status is "exited" or "dead");
                 if (dead is not null)
-                    return new(false, $"Container {Short(dead.Id)} stopped (state {dead.Status}, exit code {dead.ExitCode}).");
+                    return new(ApplyFailure.Failed, $"Container {Short(dead.Id)} stopped (state {dead.Status}, exit code {dead.ExitCode}).");
                 var unhealthy = states.FirstOrDefault(s => s.Health == "unhealthy");
                 if (unhealthy is not null)
-                    return new(false, $"Container {Short(unhealthy.Id)} failed its health check (unhealthy).");
+                    return new(ApplyFailure.Failed, $"Container {Short(unhealthy.Id)} failed its health check (unhealthy).");
 
                 var restarted = false;
                 foreach (var s in states)
@@ -59,7 +59,7 @@ public static class ReadinessWaiter
                     stableFrom ??= clock.Elapsed;
                     var needStability = states.Any(s => s.Health is null);
                     if (!needStability || clock.Elapsed - stableFrom >= stability)
-                        return new(true, "Service is running.");
+                        return new(ApplyFailure.None, "Service is running.");
                     last = "waiting for the container to remain stable";
                 }
                 else
@@ -69,7 +69,45 @@ public static class ReadinessWaiter
                 }
             }
 
-            if (clock.Elapsed >= timeout) return new(false, $"Timed out waiting for readiness: {last}.");
+            if (clock.Elapsed >= timeout) return new(ApplyFailure.Timeout, $"Timed out waiting for readiness: {last}.");
+            await Task.Delay(poll, ct);
+        }
+    }
+
+    /// <summary>
+    /// Compose, одноразовый сервис. Успех: все контейнеры на ожидаемом образе завершились с кодом 0.
+    /// Образ проверяется до кода завершения, иначе за результат можно принять старый контейнер.
+    /// </summary>
+    public static async Task<WaitResult> WaitForCompletionAsync(
+        Func<CancellationToken, Task<IReadOnlyList<ContainerState>>> getStates,
+        string expectedImage, TimeSpan timeout, TimeSpan poll, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
+
+        while (true)
+        {
+            string last;
+            ContainerState? pending = null;
+            // Контейнеры от `docker compose run` не относятся к этому запуску.
+            var states = (await getStates(ct)).Where(s => !s.OneOff).ToList();
+            var wrong = states.FirstOrDefault(s => s.Image != expectedImage);
+
+            if (states.Count == 0) last = "no service containers found";
+            else if (wrong is not null) last = $"container is using image '{wrong.Image}', expected '{expectedImage}'";
+            else
+            {
+                var failed = states.FirstOrDefault(s => s.Status == "dead" || (s.Status == "exited" && s.ExitCode != 0));
+                if (failed is not null)
+                    return new(ApplyFailure.OneShotFailed,
+                        $"One-shot container {Short(failed.Id)} failed (state {failed.Status}, exit code {failed.ExitCode}).", failed);
+
+                pending = states.FirstOrDefault(s => s.Status != "exited");
+                if (pending is null) return new(ApplyFailure.None, "One-shot service completed.");
+                last = $"container {Short(pending.Id)} has not completed (state {pending.Status}, restarts {pending.RestartCount})";
+            }
+
+            if (clock.Elapsed >= timeout)
+                return new(ApplyFailure.Timeout, $"Timed out waiting for the one-shot service to complete: {last}.", pending);
             await Task.Delay(poll, ct);
         }
     }
@@ -88,23 +126,23 @@ public static class ReadinessWaiter
         while (true)
         {
             var info = await inspect(ct);
-            if (info is null) return new(false, "Service disappeared from Swarm during the update.");
+            if (info is null) return new(ApplyFailure.Failed, "Service disappeared from Swarm during the update.");
 
             if (info.UpdateState is { } state && info.UpdateStartedAt != previousStartedAt)
             {
                 switch (state)
                 {
                     case "completed":
-                        return new(true, "Update completed.");
+                        return new(ApplyFailure.None, "Update completed.");
                     case "paused" or "rollback_completed" or "rollback_paused":
-                        return new(false, $"Update failed (state {state}): {info.UpdateMessage}");
+                        return new(ApplyFailure.Failed, $"Update failed (state {state}): {info.UpdateMessage}");
                     default:
                         last = $"update state: {state}";
                         break;
                 }
             }
 
-            if (clock.Elapsed >= timeout) return new(false, $"Timed out waiting for the update: {last}.");
+            if (clock.Elapsed >= timeout) return new(ApplyFailure.Timeout, $"Timed out waiting for the update: {last}.");
             await Task.Delay(poll, ct);
         }
     }
