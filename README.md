@@ -156,7 +156,7 @@ Successful response:
       "status": "skipped",
       "code": "protected",
       "previousImage": "ghcr.io/myorg/app:1.4.1",
-      "message": "Сервис защищён от обновления."
+      "message": "Service is protected from updates."
     }
   ],
   "cleanup": [
@@ -236,7 +236,7 @@ Ready-to-use examples:
 - [`examples/github-actions-deploy.yml`](examples/github-actions-deploy.yml)
 - [`examples/azure-pipelines-deploy.yml`](examples/azure-pipelines-deploy.yml)
 
-The CI workflow runs for pull requests targeting `main`. It runs tests, end-to-end checks, and a multi-architecture image build without publishing it. The release workflow can be started manually from `main`; it publishes `linux/amd64` and `linux/arm64` images to the configured registry with a short commit-SHA tag and the moving `latest` tag. Dispatching the workflow from another branch will skip its jobs.
+The CI workflow runs for pull requests targeting `main`. It runs tests, end-to-end checks, and a multi-architecture image build without publishing it. The release workflow can be started manually from `main`; it publishes `linux/amd64` and `linux/arm64` images to the configured registry with a `YYYYMMDD.<run number>` tag (UTC date and workflow run number) and the moving `latest` tag. Dispatching the workflow from another branch will skip its jobs.
 
 Configure these repository-level GitHub Actions settings before running the release workflow:
 
